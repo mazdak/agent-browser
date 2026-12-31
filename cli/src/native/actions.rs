@@ -5086,18 +5086,19 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
             .get("requireMd")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-    let safe_during_dialog = (skip_launch_action(action) && !read_touches_active_tab)
-        || matches!(
-            action,
-            "dialog"
-                | "screenshot"
-                | "url"
-                | "title"
-                | "tab_list"
-                | "tab_new"
-                | "tab_switch"
-                | "tab_close"
-        );
+    let safe_during_dialog =
+        (skip_launch_action(action) && !read_touches_active_tab && action != "auth_fill")
+            || matches!(
+                action,
+                "dialog"
+                    | "screenshot"
+                    | "url"
+                    | "title"
+                    | "tab_list"
+                    | "tab_new"
+                    | "tab_switch"
+                    | "tab_close"
+            );
     (!safe_during_dialog).then(|| {
         format!(
             "A JavaScript {} dialog is blocking the page: \"{}\". Resolve it with `dialog accept` or `dialog dismiss`, then retry `{}`.",
@@ -20238,6 +20239,10 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
             value === '' ? 'delete' : 'insertText', false, value
         );
         if (!inserted) return 'unusable';
+        if ((expectedField === 'password' || expectedField === 'username') &&
+            this instanceof HTMLInputElement && this.value !== value) {
+            return 'unusable';
+        }
         return this.isConnected ? 'filled' : 'document-changed';
     }
     if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
@@ -20249,6 +20254,10 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
     }
     this.dispatchEvent(new Event('input', { bubbles: true }));
     this.dispatchEvent(new Event('change', { bubbles: true }));
+    if ((expectedField === 'password' || expectedField === 'username') &&
+        this instanceof HTMLInputElement && this.value !== value) {
+        return 'unusable';
+    }
     return this.isConnected ? 'filled' : 'document-changed';
 }"#;
 
@@ -21164,11 +21173,25 @@ async fn handle_auth_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .and_then(|v| v.as_str())
         .ok_or("Missing 'field'")?;
     let field = AuthFillField::parse(field_raw)?;
-    let explicit_target = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    if cmd.get("credentialItem").and_then(Value::as_str).is_some()
+        && cmd
+            .get("credentialProvider")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Err("credentialItem requires credentialProvider".to_string());
+    }
+    let explicit_target = match cmd.get("selector") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Invalid 'selector': selector cannot be empty".to_string());
+            }
+            Some(trimmed)
+        }
+        Some(_) => return Err("Invalid 'selector': expected a string".to_string()),
+    };
 
     let (bound_page, bound_live_page) = bind_auth_login_active_page(state)
         .await
@@ -40119,6 +40142,51 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert_eq!(err, AUTH_FILL_WRONG_PASSWORD_FIELD_ERROR);
         assert!(!err.contains(credential));
         client.close().await;
+
+        // Explicitly empty selector must fail closed instead of falling back.
+        let mut state = DaemonState::new();
+        let empty_err = handle_auth_fill(
+            &json!({
+                "action": "auth_fill",
+                "name": "ecotrak",
+                "field": "password",
+                "selector": "   ",
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.contains("selector cannot be empty"));
+
+        // credentialItem without credentialProvider must fail closed.
+        let item_err = handle_auth_fill(
+            &json!({
+                "action": "auth_fill",
+                "name": "ecotrak",
+                "field": "password",
+                "credentialItem": "OtherAccount",
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(item_err.contains("credentialProvider"));
+
+        // Active-tab JS dialogs must block auth_fill rather than stalling.
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "alert".to_string(),
+            message: "confirm".to_string(),
+            url: "https://example.com/login".to_string(),
+            default_prompt: None,
+            session_id: None,
+            owner_context: None,
+        });
+        assert!(dialog_block_error(
+            "auth_fill",
+            &json!({ "action": "auth_fill", "name": "ecotrak", "field": "password" }),
+            &state,
+        )
+        .is_some());
     }
 
     #[test]

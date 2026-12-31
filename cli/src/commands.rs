@@ -2064,6 +2064,13 @@ fn parse_command_inner(
                                         usage: AUTH_FILL_USAGE,
                                     });
                                 }
+                                if other.trim().is_empty() {
+                                    return Err(ParseError::InvalidValue {
+                                        message: "selector for auth fill cannot be empty"
+                                            .to_string(),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                }
                                 if selector.is_some() {
                                     return Err(ParseError::InvalidValue {
                                         message: format!(
@@ -2077,6 +2084,14 @@ fn parse_command_inner(
                             }
                         }
                         j += 1;
+                    }
+
+                    if credential_item.is_some() && credential_provider.is_none() {
+                        return Err(ParseError::InvalidValue {
+                            message: "--item requires --credential-provider for auth fill"
+                                .to_string(),
+                            usage: AUTH_FILL_USAGE,
+                        });
                     }
 
                     let mut cmd = json!({
@@ -10061,6 +10076,33 @@ mod tests {
 
         let err = parse_command(
             &args("auth fill ecotrak password --unknown"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let empty_sel = vec![
+            "auth".to_string(),
+            "fill".to_string(),
+            "ecotrak".to_string(),
+            "password".to_string(),
+            "".to_string(),
+        ];
+        let err = parse_command(&empty_sel, &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let blank_sel = vec![
+            "auth".to_string(),
+            "fill".to_string(),
+            "ecotrak".to_string(),
+            "password".to_string(),
+            "   ".to_string(),
+        ];
+        let err = parse_command(&blank_sel, &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let err = parse_command(
+            &args("auth fill work password --item OtherAccount"),
             &default_flags(),
         )
         .unwrap_err();
